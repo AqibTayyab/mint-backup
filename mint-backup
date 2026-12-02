@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""mint-backup - simple, safe backups for Linux Mint.
+
+Makes timestamped .tar.gz archives with a SHA-256 checksum, verifies them,
+keeps only the newest N, and can run automatically every week.
+It never deletes or changes your original files.
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+DEFAULT_SOURCES = [HOME / "Documents", HOME / "Downloads", HOME / "Pictures"]
+# Override with --dest or the MINT_BACKUP_DEST environment variable. For real protection,
+# point it at a different drive, e.g. /media/<user>/<drive-label>/Backup
+DEFAULT_DEST = Path(os.environ.get("MINT_BACKUP_DEST", HOME / "Backups" / "mint-backup"))
+DEFAULT_KEEP = 5
+PREFIX = "mint-backup-"
+SUFFIX = ".tar.gz"
+EXCLUDE_NAMES = {"__pycache__", "node_modules", ".cache", ".Trash", "Trash"}
+UNIT_DIR = HOME / ".config" / "systemd" / "user"
+
+
+def human(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def notify(title, body, urgency="normal"):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-u", urgency, "-a", "mint-backup", title, body],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def is_excluded(path, dest):
+    p = Path(path)
+    if any(part in EXCLUDE_NAMES for part in p.parts):
+        return True
+    try:
+        p.resolve().relative_to(dest.resolve())
+        return True  # never back up the backup folder itself
+    except (ValueError, OSError):
+        return False
+
+
+def drive_problem(dest):
+    """If dest is on a removable drive (/media/USER/LABEL), make sure it is mounted."""
+    parts = Path(dest).absolute().parts
+    n = 0
+    if parts[1:2] == ("media",):
+        n = 4  # /media/USER/LABEL
+    elif parts[1:3] == ("run", "media"):
+        n = 5  # /run/media/USER/LABEL
+    elif parts[1:2] == ("mnt",):
+        n = 3  # /mnt/LABEL
+    if n and len(parts) >= n:
+        mount = Path(*parts[:n])
+        if not os.path.ismount(mount):
+            return (f"The drive {mount} is not mounted. Plug it in or open it in the file "
+                    "manager, then try again.")
+    return None
+
+
+def walk_sources(sources, dest):
+    """Yield (path, size) for every regular file that will be backed up."""
+    for src in sources:
+        src = Path(src)
+        if src.is_file():
+            yield src, src.stat().st_size
+            continue
+        for root, dirs, files in os.walk(src):
+            dirs[:] = [d for d in dirs if d not in EXCLUDE_NAMES
+                       and not is_excluded(Path(root) / d, dest)]
+            for f in files:
+                p = Path(root) / f
+                try:
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    yield p, p.stat().st_size
+                except OSError:
+                    continue
+
+
+def arcname_for(p):
+    p = Path(p).resolve()
+    try:
+        return str(p.relative_to(HOME))
+    except ValueError:
+        return str(p).lstrip("/")
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def list_archives(dest):
+    if not dest.is_dir():
+        return []
+    return sorted(p for p in dest.iterdir()
+                  if p.name.startswith(PREFIX) and p.name.endswith(SUFFIX))
+
+
+def verify_archive(path):
+    """Return (ok, message). Reads the whole archive and compares the checksum."""
+    path = Path(path)
+    try:
+        count = 0
+        with tarfile.open(path, "r:gz") as tf:
+            for member in tf:
+                count += 1
+                if member.isfile():
+                    f = tf.extractfile(member)
+                    while f.read(1024 * 1024):
+                        pass
+    except (tarfile.TarError, OSError, EOFError) as e:
+        return False, f"archive is damaged: {e}"
+    sidecar = path.with_name(path.name + ".sha256")
+    if sidecar.exists():
+        expected = sidecar.read_text().split()[0]
+        if sha256_of(path) != expected:
+            return False, "checksum does not match (file changed after backup)"
+        return True, f"OK, {count} entries, checksum matches"
+    return True, f"OK, {count} entries (no checksum file found)"
+
+
+def cmd_run(args):
+    sources = [Path(s).expanduser() for s in (args.source or DEFAULT_SOURCES)]
+    dest = Path(args.dest).expanduser()
+    if not args.source:  # default folders: quietly skip any that don't exist
+        for s in [s for s in sources if not s.exists()]:
+            print(f"Skipping {s} (folder does not exist)")
+        sources = [s for s in sources if s.exists()]
+    missing = [s for s in sources if not s.exists()]
+    if missing:
+        print("Source not found: " + ", ".join(map(str, missing)), file=sys.stderr)
+        return 2
+    if args.keep < 1:
+        print("--keep must be at least 1", file=sys.stderr)
+        return 2
+    problem = drive_problem(dest)
+    if problem:
+        print(problem, file=sys.stderr)
+        if args.notify:
+            notify("Backup skipped", problem, "critical")
+        return 1
+
+    files = list(walk_sources(sources, dest))
+    total = sum(size for _, size in files)
+    print(f"Backing up {len(files)} files ({human(total)}) from: "
+          + ", ".join(map(str, sources)))
+    if args.dry_run:
+        print(f"Dry run: would write to {dest}/{PREFIX}<timestamp>{SUFFIX} and keep the newest {args.keep}.")
+        return 0
+
+    dest.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(dest).free
+    if free < total:  # compression only helps, so this is a safe upper bound
+        msg = f"Not enough free space in {dest}: need up to {human(total)}, have {human(free)}."
+        print(msg, file=sys.stderr)
+        if args.notify:
+            notify("Backup failed", msg, "critical")
+        return 1
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    final = dest / f"{PREFIX}{stamp}{SUFFIX}"
+    part = final.with_name(final.name + ".part")
+    try:
+        with tarfile.open(part, "w:gz") as tf:
+            for p, _ in files:
+                tf.add(p, arcname=arcname_for(p), recursive=False)
+        part.rename(final)
+    except (OSError, tarfile.TarError) as e:
+        part.unlink(missing_ok=True)
+        print(f"Backup failed: {e}", file=sys.stderr)
+        if args.notify:
+            notify("Backup failed", str(e), "critical")
+        return 1
+
+    final.with_name(final.name + ".sha256").write_text(f"{sha256_of(final)}  {final.name}\n")
+    ok, msg = verify_archive(final)
+    print(f"Created {final} ({human(final.stat().st_size)})")
+    print(f"Verify: {msg}")
+    if not ok:
+        if args.notify:
+            notify("Backup verification failed", msg, "critical")
+        return 1
+
+    old = list_archives(dest)[:-args.keep]
+    for p in old:
+        p.unlink()
+        p.with_name(p.name + ".sha256").unlink(missing_ok=True)
+        print(f"Removed old backup: {p.name}")
+    if args.notify:
+        notify("Backup finished", f"{final.name} ({human(final.stat().st_size)})")
+    return 0
+
+
+def cmd_list(args):
+    dest = Path(args.dest).expanduser()
+    items = list_archives(dest)
+    if not items:
+        print(f"No backups in {dest}")
+        return 0
+    print(f"Backups in {dest}:")
+    for p in items:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.stat().st_mtime))
+        print(f"  {p.name}   {human(p.stat().st_size):>9}   {when}")
+    return 0
+
+
+def pick(dest, name):
+    items = list_archives(dest)
+    if name in (None, "latest"):
+        return items[-1] if items else None
+    p = Path(name).expanduser()
+    if p.is_file():
+        return p
+    p = dest / name
+    return p if p.is_file() else None
+
+
+def cmd_verify(args):
+    dest = Path(args.dest).expanduser()
+    targets = [pick(dest, args.archive)] if args.archive else list_archives(dest)
+    if not targets or targets[0] is None:
+        print("No matching backup found.", file=sys.stderr)
+        return 2
+    bad = 0
+    for p in targets:
+        ok, msg = verify_archive(p)
+        print(f"{'OK  ' if ok else 'FAIL'} {p.name}: {msg}")
+        bad += 0 if ok else 1
+    return 1 if bad else 0
+
+
+def cmd_restore(args):
+    dest = Path(args.dest).expanduser()
+    archive = pick(dest, args.archive)
+    if archive is None:
+        print("No matching backup found. Use 'mint-backup list'.", file=sys.stderr)
+        return 2
+    target = Path(args.to).expanduser()
+    target.mkdir(parents=True, exist_ok=True)
+    base = target.resolve()
+    with tarfile.open(archive, "r:gz") as tf:
+        members = []
+        for m in tf.getmembers():
+            if not (m.isfile() or m.isdir()):
+                continue
+            out = (base / m.name).resolve()
+            if base != out and base not in out.parents:
+                print(f"Skipping unsafe path: {m.name}", file=sys.stderr)
+                continue
+            members.append(m)
+        try:
+            tf.extractall(target, members=members, filter="data")
+        except TypeError:  # Python older than 3.12
+            tf.extractall(target, members=members)
+    print(f"Restored {len(members)} entries from {archive.name} into {target}")
+    print("Your originals were not touched. Copy back what you need.")
+    return 0
+
+
+def unit_texts(args):
+    script = Path(__file__).resolve()
+    exec_args = [sys.executable, str(script), "run", "--notify",
+                 "--dest", str(Path(args.dest).expanduser()), "--keep", str(args.keep)]
+    for s in (args.source or []):
+        exec_args += ["--source", str(Path(s).expanduser())]
+    service = ("[Unit]\nDescription=mint-backup scheduled backup\n\n"
+               "[Service]\nType=oneshot\nExecStart=" + " ".join(f'"{a}"' for a in exec_args) + "\n")
+    timer = (f"[Unit]\nDescription=Run mint-backup {args.every}\n\n"
+             f"[Timer]\nOnCalendar={args.every}\nPersistent=true\n\n"
+             "[Install]\nWantedBy=timers.target\n")
+    return service, timer
+
+
+def cmd_install(args):
+    service, timer = unit_texts(args)
+    if args.dry_run:
+        print("--- mint-backup.service ---\n" + service)
+        print("--- mint-backup.timer ---\n" + timer)
+        return 0
+    UNIT_DIR.mkdir(parents=True, exist_ok=True)
+    (UNIT_DIR / "mint-backup.service").write_text(service)
+    (UNIT_DIR / "mint-backup.timer").write_text(timer)
+    for cmd in (["daemon-reload"], ["enable", "--now", "mint-backup.timer"]):
+        r = subprocess.run(["systemctl", "--user"] + cmd)
+        if r.returncode != 0:
+            print("systemctl failed. Are you in a normal desktop session?", file=sys.stderr)
+            return 1
+    print(f"Installed. A backup will run {args.every} (missed runs happen at next login).")
+    print("Check it with: mint-backup status")
+    return 0
+
+
+def cmd_uninstall(_args):
+    subprocess.run(["systemctl", "--user", "disable", "--now", "mint-backup.timer"], check=False)
+    for n in ("mint-backup.service", "mint-backup.timer"):
+        (UNIT_DIR / n).unlink(missing_ok=True)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    print("Automatic backups removed. Existing backups were kept.")
+    return 0
+
+
+def cmd_status(args):
+    dest = Path(args.dest).expanduser()
+    items = list_archives(dest)
+    print(f"Backup folder: {dest}")
+    problem = drive_problem(dest)
+    if problem:
+        print("WARNING: " + problem)
+    if items:
+        last = items[-1]
+        age_h = (time.time() - last.stat().st_mtime) / 3600
+        print(f"Backups: {len(items)}, latest {last.name} ({age_h / 24:.1f} days ago)"
+              if age_h >= 24 else f"Backups: {len(items)}, latest {last.name} ({age_h:.1f} hours ago)")
+    else:
+        print("Backups: none yet. Run: mint-backup run")
+    r = subprocess.run(["systemctl", "--user", "list-timers", "mint-backup.timer", "--no-pager"],
+                       capture_output=True, text=True, check=False)
+    if "mint-backup.timer" in r.stdout:
+        print("Automatic backups: ON")
+        print(r.stdout.strip())
+    else:
+        print("Automatic backups: OFF (turn on with: mint-backup install)")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="mint-backup", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="cmd")
+
+    def common(p, with_keep=False):
+        p.add_argument("--dest", default=str(DEFAULT_DEST), help=f"backup folder (default {DEFAULT_DEST})")
+        if with_keep:
+            p.add_argument("--keep", type=int, default=DEFAULT_KEEP, help="how many backups to keep (default 5)")
+            p.add_argument("--source", action="append", help="folder or file to back up (repeatable; default Documents, Downloads, Pictures)")
+
+    p = sub.add_parser("run", help="make a backup now")
+    common(p, True)
+    p.add_argument("--dry-run", action="store_true", help="show what would be backed up, write nothing")
+    p.add_argument("--notify", action="store_true", help="send a desktop notification when done")
+    p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("list", help="list backups")
+    common(p)
+    p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("verify", help="check backups are readable and match their checksum")
+    common(p)
+    p.add_argument("archive", nargs="?", help="file name, path, or 'latest' (default: all)")
+    p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("restore", help="extract a backup into a folder (never overwrites originals)")
+    common(p)
+    p.add_argument("archive", nargs="?", default="latest", help="file name, path, or 'latest'")
+    p.add_argument("--to", default=str(HOME / "mint-backup-restore"), help="where to extract (default ~/mint-backup-restore)")
+    p.set_defaults(fn=cmd_restore)
+
+    p = sub.add_parser("install", help="run backups automatically (systemd user timer)")
+    common(p, True)
+    p.add_argument("--every", default="weekly", help="systemd schedule: daily, weekly, monthly (default weekly)")
+    p.add_argument("--dry-run", action="store_true", help="print the unit files, install nothing")
+    p.set_defaults(fn=cmd_install)
+
+    p = sub.add_parser("uninstall", help="stop automatic backups")
+    p.set_defaults(fn=cmd_uninstall)
+
+    p = sub.add_parser("status", help="show latest backup and whether the timer is on")
+    common(p)
+    p.set_defaults(fn=cmd_status)
+
+    args = parser.parse_args()
+    if not args.cmd:
+        parser.print_help()
+        return 0
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
